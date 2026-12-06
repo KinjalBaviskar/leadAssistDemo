@@ -2,3 +2,4 @@
 .env
 leadassist.db
 __pycache__/
+.pytest_cache/

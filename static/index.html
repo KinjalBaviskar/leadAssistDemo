@@ -529,8 +529,8 @@ async function upload() {
 let leadTab = "overview";
 function renderLead() {
   const l = current, x = l.extraction, e = l.estimate, f = l.feasibility, r = l.recommendation, company = isCompany();
-  const tabs = [["overview", "Overview"], ["requirements", "Requirements"], ...(company ? [["scope", "Scope changes"]] : []),
-    ...(company || l.proposal ? [["proposal", "Proposal"]] : []), ["discussion", `Discussion${l.comments.length ? ` (${l.comments.length})` : ""}`]];
+  const tabs = (window.M4 ? M4.adjustTabs : (t) => t)([["overview", "Overview"], ["requirements", "Requirements"], ...(company ? [["scope", "Scope changes"]] : []),
+    ...(company || l.proposal ? [["proposal", "Proposal"]] : []), ["discussion", `Discussion${l.comments.length ? ` (${l.comments.length})` : ""}`]], l, company); // MODULE4 HOOK (2 of 3)
   if (!tabs.some(t => t[0] === leadTab)) leadTab = "overview";
   $("main").innerHTML = `<div class="animate-fadeUp space-y-6">
     <button onclick="go('${company ? "leads" : "home"}')" class="inline-flex items-center gap-1.5 text-sm font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200">${icon("back")}Back</button>
@@ -572,6 +572,7 @@ const miniStat = (label, value) => `<div class="rounded-md border border-zinc-20
 
 function tabBody() {
   const l = current, x = l.extraction, e = l.estimate, f = l.feasibility;
+  if (window.M4 && M4.owns(leadTab)) return M4.tabBody(leadTab, l); // MODULE4 HOOK (3 of 3)
   if (leadTab === "overview") {
     const parts = [["Base setup", e.breakdown.base], ["Features", e.breakdown.features], ["Integrations", e.breakdown.integrations], ["QA, PM & deployment", e.breakdown.overhead_35pct]];
     const max = Math.max(...parts.map(p => p[1]), 1);
@@ -724,6 +725,7 @@ fetch("/api/health").then(r => r.json()).then(h => {
 hydrateIcons();
 boot();
 </script>
+<script src="/static/module4.js"></script><!-- MODULE4 HOOK: UI for workflow and change management -->
 <style type="text/tailwindcss">
   @layer components {
     .input { @apply w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm outline-none transition placeholder:text-zinc-400 focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 dark:border-zinc-700 dark:bg-zinc-900 dark:focus:border-brand-400; }
