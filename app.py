@@ -567,6 +567,15 @@ def health() -> dict[str, Any]:
 
 
 seed_users()
+
+# MODULE4 HOOK (1 of 3): workflow automation and change management, see module4/README.md
+import module4  # noqa: E402
+
+module4.install(app, module4.Host(
+    db=db, current_user=current_user, estimate=estimate, feasibility=feasibility, recommend=recommend,
+    extract_text=extract_text, gemini=gemini, gemini_json=gemini_json, Extraction=Extraction, Feature=Feature,
+    hourly_rate=HOURLY_RATE, complexity_hours=COMPLEXITY_HOURS, create_user=create_user))
+
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 
 

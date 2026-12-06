@@ -1,5 +1,7 @@
 # LeadAssist – Prototype
 
+> This copy also contains **Module 4 (workflow automation and change management)**. Start with [README_MODULE4.md](README_MODULE4.md).
+
 A small working prototype of the AI lead-management assistant: one FastAPI file, one HTML page, Gemini as the LLM (`gemini-3.5-flash` by default, falling back to `gemini-3.8-flash` if the configured model is retired), and SQLite for storage.
 
 ## Run
