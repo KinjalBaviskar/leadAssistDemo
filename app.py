@@ -27,15 +27,33 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-load_dotenv()
+from module2_estimation import (
+    COMPLEXITY_HOURS,
+    HOURLY_RATE,
+    Extraction,
+    Feature,
+    estimate,
+    feasibility,
+    generate_estimation_report,
+    recommend,
+    run_module2,
+    smooth,
+)
 
 BASE = Path(__file__).parent
+ENV_PATH = BASE / ".env"
 DB_PATH = BASE / "leadassist.db"
+
+
+def reload_env() -> None:
+    """Reload .env so edits to GEMINI_API_KEY / GEMINI_MODEL take effect without restarting."""
+    load_dotenv(ENV_PATH, override=True)
+
+
+reload_env()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash"
 # Tried in order if the configured model is retired / not found for this API key.
-FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-3.8-flash"]
-HOURLY_RATE = float(os.getenv("HOURLY_RATE", "1800"))  # INR, blended
-COMPLEXITY_HOURS = {"low": 16, "medium": 36, "high": 72}
+FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.5-flash"]
 
 app = FastAPI(title="LeadAssist Prototype")
 
@@ -133,25 +151,7 @@ def extract_text(name: str, data: bytes) -> str:
     raise HTTPException(400, f"Unsupported file type '{ext}'. Upload PDF, DOCX, TXT or MD.")
 
 
-# --------------------------------------------------------------------------- Gemini
-class Feature(BaseModel):
-    name: str
-    complexity: str = "medium"  # low | medium | high
-
-
-class Extraction(BaseModel):
-    project_type: str | None = None
-    summary: str = ""
-    features: list[Feature] = Field(default_factory=list)
-    integrations: list[str] = Field(default_factory=list)
-    technologies: list[str] = Field(default_factory=list)
-    budget_inr: float | None = None
-    timeline_days: int | None = None
-    missing_fields: list[str] = Field(default_factory=list)
-    follow_up_questions: list[str] = Field(default_factory=list)
-    risks: list[str] = Field(default_factory=list)
-
-
+# --------------------------------------------------------------------------- Gemini (Module 1 extraction & scope diff)
 class ScopeDiff(BaseModel):
     added: list[Feature] = Field(default_factory=list)
     removed: list[str] = Field(default_factory=list)
@@ -160,21 +160,28 @@ class ScopeDiff(BaseModel):
 
 
 _client = None
+_client_key = ""
 
 
 def gemini(prompt: str, json_mode: bool = True) -> str:
-    """Call Gemini. Falls back to newer models on 404; raises HTTP 503 with a clear message otherwise."""
-    global _client, GEMINI_MODEL
+    """Call Gemini. Falls back to available models on 404; raises HTTP 503 with a clear message otherwise."""
+    global _client, _client_key, GEMINI_MODEL
+    reload_env()
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
-        raise HTTPException(503, "GEMINI_API_KEY is not set. Add it to .env and restart the server.")
+        raise HTTPException(503, "GEMINI_API_KEY is not set. Add it to .env and save the file.")
+    configured_model = (os.getenv("GEMINI_MODEL") or "").strip()
+    if configured_model:
+        GEMINI_MODEL = configured_model
     from google import genai
     from google.genai import types
 
-    if _client is None:
+    if _client is None or _client_key != key:
         _client = genai.Client(api_key=key)
+        _client_key = key
     config = types.GenerateContentConfig(
         temperature=0.2, response_mime_type="application/json" if json_mode else "text/plain")
+    last_error: Exception | None = None
     for model in [GEMINI_MODEL] + [m for m in FALLBACK_MODELS if m != GEMINI_MODEL]:
         try:
             resp = _client.models.generate_content(model=model, contents=prompt, config=config)
@@ -210,65 +217,7 @@ Client requirement:
 \"\"\"{text}\"\"\""""
 
 
-# --------------------------------------------------------------------------- deterministic engines
-def estimate(features: list[Feature], integrations: list[str]) -> dict[str, Any]:
-    feature_hours = sum(COMPLEXITY_HOURS.get(f.complexity.lower(), 36) for f in features)
-    dev = 60 + feature_hours + 32 * len(integrations)  # base setup + features + integrations
-    total = round(dev * 1.35)  # + QA, PM, design, deployment overhead
-    team = max(2, min(8, round(math.sqrt(total / 160)) + 1))
-    duration = math.ceil(total / (6 * team * 0.8) * 7 / 5)  # calendar days
-    return {
-        "hours": total,
-        "cost": round(total * HOURLY_RATE),
-        "team_size": team,
-        "duration_days": duration,
-        "breakdown": {"base": 60, "features": feature_hours, "integrations": 32 * len(integrations),
-                      "overhead_35pct": total - dev},
-    }
-
-
-def smooth(ratio: float, mid: float, k: float) -> float:
-    return round(100 / (1 + math.exp(-k * (ratio - mid))), 1)
-
-
-def feasibility(ext: Extraction, est: dict[str, Any]) -> dict[str, Any]:
-    high = sum(1 for f in ext.features if f.complexity.lower() == "high")
-    technical = max(20.0, 92 - 4 * high - 3 * max(0, len(ext.integrations) - 2))
-    budget = smooth(ext.budget_inr / est["cost"], 0.8, 6) if ext.budget_inr else 55.0
-    needed = est["duration_days"] * 1.15
-    timeline = smooth(ext.timeline_days / needed, 0.9, 7) if ext.timeline_days else 60.0
-    overall = round(0.35 * technical + 0.35 * budget + 0.30 * timeline, 1)
-    notes = []
-    if ext.budget_inr:
-        notes.append(f"Budget covers {ext.budget_inr / est['cost']:.0%} of the estimated cost.")
-    if ext.timeline_days:
-        notes.append(f"Requested {ext.timeline_days} days vs ~{needed:.0f} days needed (incl. 15% buffer).")
-    return {"technical": technical, "budget": budget, "timeline": timeline, "overall": overall, "notes": notes}
-
-
-def recommend(feas: dict[str, Any], ext: Extraction, est: dict[str, Any]) -> dict[str, Any]:
-    revenue = ext.budget_inr or est["cost"]
-    delivery_cost = est["cost"] * 0.6  # internal cost assumed at 60% of billing
-    margin = (revenue - delivery_cost) / revenue
-    profitability = max(0.0, min(100.0, (margin + 0.2) / 0.6 * 100))
-    clarity = max(0, 100 - 10 * len(ext.missing_fields))
-    score = round(0.45 * feas["overall"] + 0.35 * profitability + 0.20 * clarity, 1)
-    order = ["PRIORITIZE", "PURSUE_WITH_CONDITIONS", "REVIEW", "DEPRIORITIZE"]
-    category = ("PRIORITIZE" if score >= 70 else "PURSUE_WITH_CONDITIONS" if score >= 55
-                else "REVIEW" if score >= 40 else "DEPRIORITIZE")
-    # Guardrail: one very weak feasibility dimension (e.g. impossible deadline) caps the category.
-    weakest = min(feas["technical"], feas["budget"], feas["timeline"])
-    cap = "REVIEW" if weakest < 20 else "PURSUE_WITH_CONDITIONS" if weakest < 40 else "PRIORITIZE"
-    cap_reason = None
-    if order.index(category) < order.index(cap):
-        category = cap
-        score = min(score, 69.0 if cap == "PURSUE_WITH_CONDITIONS" else 54.0)  # keep score consistent with verdict
-        weak = min((("technical", feas["technical"]), ("budget", feas["budget"]), ("timeline", feas["timeline"])),
-                   key=lambda kv: kv[1])
-        cap_reason = f"Capped at {cap.replace('_', ' ').lower()}: {weak[0]} feasibility is only {weak[1]:.0f}/100."
-    return {"score": score, "category": category, "cap_reason": cap_reason, "expected_revenue": round(revenue),
-            "delivery_cost": round(delivery_cost), "profit_margin": round(margin, 3),
-            "profitability_score": round(profitability, 1), "clarity_score": clarity}
+# --------------------------------------------------------------------------- input validation helpers (Module 1 -> Module 2)
 
 
 def parse_client_inputs(min_lakh: str, max_lakh: str, delivery: str) -> dict[str, Any]:
@@ -343,12 +292,31 @@ class CommentIn(BaseModel):
     text: str = Field(min_length=1, max_length=3000)
 
 
-INTERNAL_KEYS = ("recommendation", "scope_changes")
+class Module2In(BaseModel):
+    requirements: Extraction
+    project_title: str = Field(default="Standalone Estimation", min_length=1, max_length=200)
+    client_name: str = Field(default="Prospective Client", min_length=1, max_length=200)
+    hourly_rate: float = Field(default=HOURLY_RATE, gt=0, le=100000)
+    use_ai: bool = True
+    save_as_lead: bool = False
+
+
+class ReestimateIn(BaseModel):
+    hourly_rate: float = Field(default=HOURLY_RATE, gt=0, le=100000)
+    use_ai: bool = True
+    requirements: Extraction | None = None
+
+
+INTERNAL_KEYS = ("recommendation", "scope_changes", "estimation_report")
 
 
 def client_view(lead: dict[str, Any]) -> dict[str, Any]:
-    """What a client may see: their analysis and estimate, not internal profitability or rationale."""
+    """What a client may see: their analysis and estimate, not internal profitability, rationale, or manager reports."""
     view = {k: v for k, v in lead.items() if k not in INTERNAL_KEYS}
+    est = view.get("estimate") or {}
+    view["estimate"] = {k: est[k] for k in ("hours", "cost", "team_size", "duration_days", "breakdown") if k in est}
+    feas = view.get("feasibility") or {}
+    view["feasibility"] = {k: feas[k] for k in ("technical", "budget", "timeline", "overall", "notes") if k in feas}
     if lead.get("status") != "APPROVED":
         view["proposal"] = None
     return view
@@ -427,24 +395,36 @@ async def submit_lead(
 
     ext: Extraction = gemini_json(EXTRACT_PROMPT.format(text=requirement), Extraction)
     apply_client_inputs(ext, inputs)
-    est = estimate(ext.features, ext.integrations)
-    feas = feasibility(ext, est)
-    rec = recommend(feas, ext, est)
-    rec["rationale"] = gemini(
-        "In 3-4 sentences, explain this sales recommendation to a manager and give ONE concrete next best action. "
-        "Use the numbers exactly as given, do not invent new ones.\n" + json.dumps(
-            {"project": project_title, "summary": ext.summary, "estimate": est, "feasibility": feas,
-             "recommendation": rec, "missing_info": ext.missing_fields, "risks": ext.risks}),
-        json_mode=False)
     is_client = user["role"] == "client"
-    lead = {"id": uuid.uuid4().hex[:10], "created_at": datetime.now().isoformat(timespec="seconds"),
-            "owner_id": user["id"] if is_client else None,
-            "client_name": user["company"] if is_client else (client_name or "Walk-in client"),
-            "submitted_by": user["name"], "project_title": project_title, "documents": names,
-            "client_inputs": {k: inputs[k] for k in ("budget_min", "budget_max", "delivery_date")},
-            "requirement_text": requirement, "extraction": ext.model_dump(), "estimate": est, "feasibility": feas,
-            "recommendation": rec, "status": "PENDING_REVIEW", "comments": [], "scope_changes": [],
-            "proposal": None}
+    resolved_client = user["company"] if is_client else (client_name or "Walk-in client")
+    m2 = run_module2(
+        ext,
+        project_title=project_title,
+        client_name=resolved_client,
+        hourly_rate=HOURLY_RATE,
+        use_ai=True,
+        gemini_json_fn=gemini_json,
+    )
+    lead = {
+        "id": uuid.uuid4().hex[:10],
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "owner_id": user["id"] if is_client else None,
+        "client_name": resolved_client,
+        "submitted_by": user["name"],
+        "project_title": project_title,
+        "documents": names,
+        "client_inputs": {k: inputs[k] for k in ("budget_min", "budget_max", "delivery_date")},
+        "requirement_text": requirement,
+        "extraction": m2["extraction"],
+        "estimate": m2["estimate"],
+        "feasibility": m2["feasibility"],
+        "recommendation": m2["recommendation"],
+        "estimation_report": m2["estimation_report"],
+        "status": "PENDING_REVIEW",
+        "comments": [],
+        "scope_changes": [],
+        "proposal": None,
+    }
     save_lead(lead)
     return client_view(lead) if is_client else lead
 
@@ -530,13 +510,104 @@ def decide_scope(lead_id: str, change_id: str, decision: str,
     if change is None or change["status"] != "PENDING":
         raise HTTPException(400, "Change not found or already decided")
     change["status"] = "APPROVED" if decision == "approve" else "REJECTED"
-    if decision == "approve":  # update scope + estimate
+    if decision == "approve":  # update scope + estimate + estimation report
         removed = {n.lower() for n in change["diff"]["removed"]}
         feats = [f for f in lead["extraction"]["features"] if f["name"].lower() not in removed]
         feats += change["diff"]["added"]
         lead["extraction"]["features"] = feats
+        rate = lead["estimate"].get("hourly_rate", HOURLY_RATE)
         for key, add in (("hours", "additional_hours"), ("cost", "additional_cost"), ("duration_days", "additional_days")):
             lead["estimate"][key] += change[add]
+        if "pert" in lead["estimate"]:
+            lead["estimate"]["pert"]["likely_hours"] = lead["estimate"]["hours"]
+            lead["estimate"]["pert"]["cost_expected"] = lead["estimate"]["cost"]
+            lead["estimate"]["pert"]["optimistic_hours"] = round(lead["estimate"]["hours"] * 0.85)
+            lead["estimate"]["pert"]["pessimistic_hours"] = round(lead["estimate"]["hours"] * 1.25)
+            lead["estimate"]["pert"]["cost_min"] = round(lead["estimate"]["pert"]["optimistic_hours"] * rate)
+            lead["estimate"]["pert"]["cost_max"] = round(lead["estimate"]["pert"]["pessimistic_hours"] * rate)
+        lead["estimation_report"] = generate_estimation_report(
+            project_title=lead["project_title"],
+            client_name=lead["client_name"],
+            extraction=lead["extraction"],
+            est=lead["estimate"],
+            feas=lead["feasibility"],
+            rec=lead["recommendation"],
+        )
+    save_lead(lead)
+    return lead
+
+
+@app.post("/api/module2/estimate")
+def module2_standalone(body: Module2In, user: dict[str, Any] = Depends(company_only)) -> dict[str, Any]:
+    """Standalone Module 2 endpoint: accepts Module 1 Extraction JSON -> estimation, feasibility & report."""
+    m2 = run_module2(
+        body.requirements,
+        project_title=body.project_title,
+        client_name=body.client_name,
+        hourly_rate=body.hourly_rate,
+        use_ai=body.use_ai,
+        gemini_json_fn=gemini_json,
+    )
+    if body.save_as_lead:
+        lead = {
+            "id": uuid.uuid4().hex[:10],
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "owner_id": None,
+            "client_name": body.client_name,
+            "submitted_by": user["name"],
+            "project_title": body.project_title,
+            "documents": ["Module 1 JSON"],
+            "client_inputs": {"budget_min": None, "budget_max": None, "delivery_date": None},
+            "requirement_text": m2["extraction"].get("summary", ""),
+            "extraction": m2["extraction"],
+            "estimate": m2["estimate"],
+            "feasibility": m2["feasibility"],
+            "recommendation": m2["recommendation"],
+            "estimation_report": m2["estimation_report"],
+            "status": "PENDING_REVIEW",
+            "comments": [],
+            "scope_changes": [],
+            "proposal": None,
+        }
+        save_lead(lead)
+        m2["lead_id"] = lead["id"]
+    return m2
+
+
+@app.post("/api/leads/{lead_id}/reestimate")
+def reestimate_lead(lead_id: str, body: ReestimateIn, user: dict[str, Any] = Depends(company_only)) -> dict[str, Any]:
+    """Re-run Module 2 estimation, feasibility, and report for an existing lead."""
+    lead = load_lead(lead_id)
+    ext = body.requirements or Extraction.model_validate(lead["extraction"])
+    m2 = run_module2(
+        ext,
+        project_title=lead["project_title"],
+        client_name=lead["client_name"],
+        hourly_rate=body.hourly_rate,
+        use_ai=body.use_ai,
+        gemini_json_fn=gemini_json,
+    )
+    lead["extraction"] = m2["extraction"]
+    lead["estimate"] = m2["estimate"]
+    lead["feasibility"] = m2["feasibility"]
+    lead["recommendation"] = m2["recommendation"]
+    lead["estimation_report"] = m2["estimation_report"]
+    save_lead(lead)
+    return lead
+
+
+@app.post("/api/leads/{lead_id}/estimation-report")
+def estimation_report(lead_id: str, user: dict[str, Any] = Depends(company_only)) -> dict[str, Any]:
+    """Generate or refresh the Manager Estimation & Feasibility Report for an existing lead."""
+    lead = load_lead(lead_id)
+    lead["estimation_report"] = generate_estimation_report(
+        project_title=lead["project_title"],
+        client_name=lead["client_name"],
+        extraction=lead["extraction"],
+        est=lead["estimate"],
+        feas=lead["feasibility"],
+        rec=lead["recommendation"],
+    )
     save_lead(lead)
     return lead
 
@@ -562,8 +633,10 @@ def proposal(lead_id: str, user: dict[str, Any] = Depends(company_only)) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    reload_env()
+    model = (os.getenv("GEMINI_MODEL") or "").strip() or GEMINI_MODEL
     return {"status": "ok", "gemini_key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
-            "model": GEMINI_MODEL}
+            "model": model}
 
 
 seed_users()
